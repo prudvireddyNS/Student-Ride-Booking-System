@@ -2,8 +2,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Toaster, toast } from 'react-hot-toast';
-import { MapContainer, TileLayer, Marker, Polyline } from 'react-leaflet';
-import { FiLogOut, FiMapPin, FiClock, FiStar, FiUser, FiSend } from 'react-icons/fi';
+import { MapContainer, TileLayer, Marker, Polyline, useMap } from 'react-leaflet'; 
+import { FiLogOut, FiMapPin, FiClock, FiStar, FiUser } from 'react-icons/fi';
 import * as api from '../../api';
 
 // --- Reusable Components ---
@@ -82,30 +82,39 @@ const RatingModal = ({ booking, onSubmit, onClose }) => {
     );
 };
 
+function MapUpdater({ bounds }) {
+    const map = useMap(); // Get the map instance from the parent MapContainer
+  
+    useEffect(() => {
+      // Check if we have valid bounds (an array of two coordinates)
+      if (bounds && bounds.length > 0) {
+        // fitBounds automatically calculates the best zoom level and center
+        // to show all points in the 'bounds' array.
+        map.fitBounds(bounds, { padding: [50, 50] }); // Add some padding
+      }
+    }, [bounds, map]); // Rerun this effect when the bounds change
+  
+    return null; // This component doesn't render any visible element
+  }
+
 // --- Main Dashboard Component ---
 export default function StudentDashboard() {
     const [user, setUser] = useState(null);
     const [destination, setDestination] = useState('');
     const [fareEstimate, setFareEstimate] = useState(null);
     const [booking, setBooking] = useState(null);
-    const [driverLocation, setDriverLocation] = useState(null);
+    // const [driverLocation, setDriverLocation] = useState(null);
     const [loading, setLoading] = useState(true);
     const [actionLoading, setActionLoading] = useState(false);
     const [showRatingModal, setShowRatingModal] = useState(null);
     const [rideHistory, setRideHistory] = useState([]);
     const [activeTab, setActiveTab] = useState('book');
+    // const [currentLocation, setCurrentLocation] = useState(null); // Student's own location
+    const [currentLocation, setCurrentLocation] = useState(null);
+    const [driverLocation, setDriverLocation] = useState(null);
+    const locationInterval = useRef(null);
     const ws = useRef(null);
     const navigate = useNavigate();
-    
-    // Hardcoded campus location for map center
-    const CAMPUS_LOCATION = [13.6288, 79.4192]; 
-    // Hardcoded destination coordinates for polyline
-    const DESTINATIONS = {
-        "Tirupati": [13.6288, 79.4192],
-        "Mall": [13.6500, 79.4200], // Example coordinates
-        "Station": [13.6333, 79.4167], // Example coordinates
-        "Airport": [13.6333, 79.3500]  // Example coordinates
-    };
 
     const setupWebSocket = useCallback((userId) => {
         if (ws.current) ws.current.close();
@@ -119,22 +128,34 @@ export default function StudentDashboard() {
                 if (data.booking.status === 'COMPLETED' && !data.booking.rating) {
                     setShowRatingModal(data.booking);
                 } else if (['COMPLETED', 'CANCELLED'].includes(data.booking.status)) {
-                    // Reset view after ride ends
                     setTimeout(() => {
                         setBooking(null);
                         setFareEstimate(null);
                         setDriverLocation(null);
                     }, 5000);
                 }
-            } else if (data.type === 'driver_location') {
-                setDriverLocation([data.lat, data.lng]);
+            } else if (data.type === 'driver_location_update') {
+                if (data.location) {
+                    setDriverLocation([data.location.latitude, data.location.longitude]);
+                }
             }
         };
         ws.current.onclose = () => console.log('WebSocket Disconnected');
         ws.current.onerror = (error) => console.error('WebSocket Error:', error);
     }, []);
 
+    // MODIFIED: Main initialization effect
     useEffect(() => {
+        // Get student's initial location on component load
+        navigator.geolocation.getCurrentPosition(
+            (position) => {
+                const { latitude, longitude } = position.coords;
+                setCurrentLocation([latitude, longitude]);
+            },
+            () => toast.error("Please enable location services to use the app."),
+            { enableHighAccuracy: true }
+        );
+
         const initialize = async () => {
             try {
                 const userData = JSON.parse(localStorage.getItem('user'));
@@ -143,12 +164,10 @@ export default function StudentDashboard() {
                     return;
                 }
                 setUser(userData);
-
                 const activeBooking = await api.getActiveBookingForUser(userData.id);
                 if (activeBooking) {
                     setBooking(activeBooking);
                 }
-
                 setupWebSocket(userData.id);
             } catch (error) {
                 navigate('/login');
@@ -160,14 +179,46 @@ export default function StudentDashboard() {
         return () => ws.current?.close();
     }, [navigate, setupWebSocket]);
 
+    // NEW: Effect to stream student's location during an active ride
+    useEffect(() => {
+        const sendLocationUpdate = () => {
+            if (!ws.current || ws.current.readyState !== WebSocket.OPEN) return;
+            navigator.geolocation.getCurrentPosition((position) => {
+                const { latitude, longitude } = position.coords;
+                setCurrentLocation([latitude, longitude]); // Update location state
+                ws.current.send(JSON.stringify({
+                    type: 'location_update',
+                    location: { latitude, longitude }
+                }));
+            });
+        };
+
+        if (booking && ['REQUESTED', 'ASSIGNED', 'ARRIVING'].includes(booking.status)) {
+            if (locationInterval.current) clearInterval(locationInterval.current);
+            locationInterval.current = setInterval(sendLocationUpdate, 5000);
+        } else {
+            if (locationInterval.current) clearInterval(locationInterval.current);
+        }
+
+        return () => { // Cleanup
+            if (locationInterval.current) clearInterval(locationInterval.current);
+        };
+    }, [booking]);
+
+    // MODIFIED: Send pickup coordinates to the backend
     const handleGetEstimate = async () => {
-        if (!destination) {
-            toast.error("Please select a destination.");
+        if (!destination || !currentLocation) {
+            toast.error("Please select a destination and enable location.");
             return;
         }
         setActionLoading(true);
         try {
-            const estimate = await api.getFareEstimate({ student_id: user.id, destination });
+            const estimate = await api.getFareEstimate({
+                student_id: user.id,
+                destination,
+                pickup_latitude: currentLocation[0],
+                pickup_longitude: currentLocation[1],
+            });
             setFareEstimate(estimate);
             toast.success("Fare estimate calculated!");
         } catch (error) {
@@ -177,10 +228,17 @@ export default function StudentDashboard() {
         }
     };
     
+    // MODIFIED: Send pickup coordinates to the backend
     const handleBookRide = async () => {
+        if (!fareEstimate || !currentLocation) return;
         setActionLoading(true);
         try {
-            const newBooking = await api.createBooking({ student_id: user.id, destination });
+            const newBooking = await api.createBooking({
+                student_id: user.id,
+                destination,
+                pickup_latitude: currentLocation[0],
+                pickup_longitude: currentLocation[1],
+            });
             setBooking(newBooking);
             setFareEstimate(null);
             toast.success("Ride booked successfully! Searching for a driver.");
@@ -242,9 +300,16 @@ export default function StudentDashboard() {
     if (loading) {
         return <div className="h-screen w-screen flex items-center justify-center">Loading...</div>;
     }
-    
-    const destinationCoords = DESTINATIONS[booking?.destination];
-    const polyline = driverLocation && destinationCoords ? [driverLocation, destinationCoords] : [];
+
+    // MODIFIED: Map logic to use live data
+    const polyline = currentLocation && driverLocation ? [currentLocation, driverLocation] : [];
+
+    const bounds =
+    currentLocation && driverLocation
+      ? [currentLocation, driverLocation]
+      : null;
+
+    const mapCenter = currentLocation || [13.6288, 79.4192];
 
     return (
         <>
@@ -338,13 +403,24 @@ export default function StudentDashboard() {
 
                 {/* Map View */}
                 <div className="w-2/3 h-full">
-                    <MapContainer center={CAMPUS_LOCATION} zoom={14} scrollWheelZoom={false} style={{ height: '100%', width: '100%' }}>
-                        <TileLayer
-                            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                        />
-                        {driverLocation && <Marker position={driverLocation} />}
-                        <Polyline pathOptions={{ color: 'blue' }} positions={polyline} />
+                    {/* MODIFIED: We no longer need to set zoom manually as fitBounds will handle it */}
+                    <MapContainer center={mapCenter} zoom={15} scrollWheelZoom={true} style={{ height: '100%', width: '100%' }}>
+                    <TileLayer
+                        attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                        url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                    />
+                    
+                    {/* Student's Marker (You are here) */}
+                    {currentLocation && <Marker position={currentLocation} />}
+                    
+                    {/* Driver's Marker */}
+                    {driverLocation && <Marker position={driverLocation} />}
+
+                    {/* Blue line connecting student and driver */}
+                    <Polyline pathOptions={{ color: 'blue' }} positions={bounds || []} />
+
+                    {/* NEW: Add the MapUpdater component here */}
+                    <MapUpdater bounds={bounds} />
                     </MapContainer>
                 </div>
             </div>

@@ -329,7 +329,10 @@ def estimate_fare(booking: schemas.BookingCreate, db: Session = Depends(get_db))
     ).count()
     
     base_fare, distance_fare, surge_multiplier, total_fare = core.calculate_fare(
-        booking.destination, active_requests, online_drivers
+        pickup_coords=(booking.pickup_latitude, booking.pickup_longitude),
+        destination=booking.destination,
+        active_requests=active_requests,
+        online_drivers=online_drivers
     )
     
     return schemas.FareEstimate(
@@ -350,15 +353,25 @@ async def create_booking(booking: schemas.BookingCreate, db: Session = Depends(g
     if existing_booking:
         raise HTTPException(status_code=400, detail="Student already has an active booking")
     
-    fare_estimate = estimate_fare(booking, db)
+    active_requests = db.query(models.Booking).filter(models.Booking.status == "REQUESTED").count()
+    online_drivers = db.query(models.User).filter(models.User.role == "driver", models.User.is_active == 1).count()
+
+    base_fare, distance_fare, surge_multiplier, total_fare = core.calculate_fare(
+        pickup_coords=(booking.pickup_latitude, booking.pickup_longitude),
+        destination=booking.destination,
+        active_requests=active_requests,
+        online_drivers=online_drivers
+    )
     
     db_booking = models.Booking(
         student_id=booking.student_id,
         destination=booking.destination,
-        base_fare=fare_estimate.base_fare,
-        distance_fare=fare_estimate.distance_fare,
-        surge_multiplier=fare_estimate.surge_multiplier,
-        total_fare=fare_estimate.total_fare,
+        pickup_latitude=booking.pickup_latitude,
+        pickup_longitude=booking.pickup_longitude,
+        base_fare=base_fare,
+        distance_fare=distance_fare,
+        surge_multiplier=surge_multiplier,
+        total_fare=total_fare,
         status="REQUESTED"
     )
     
@@ -780,21 +793,29 @@ async def websocket_driver_endpoint(websocket: WebSocket, driver_id: int):
                 longitude = location.get("longitude")
                 
                 if latitude and longitude:
-                    if latitude and longitude:
-                        db = SessionLocal()
-                        try:
-                            # Check if location exists
-                            db_location = db.query(models.DriverLocation).filter(models.DriverLocation.driver_id == driver_id).first()
-                            if db_location:
-                                db_location.latitude = latitude
-                                db_location.longitude = longitude
-                            else:
-                                db_location = models.DriverLocation(driver_id=driver_id, latitude=latitude, longitude=longitude)
-                                db.add(db_location)
-                            db.commit()
-                        finally:
-                            db.close()
+                    db = SessionLocal()
+                    active_booking = None  # Define outside the try block
+                    try:
+                        # Check if location exists and update/create it
+                        db_location = db.query(models.DriverLocation).filter(models.DriverLocation.driver_id == driver_id).first()
+                        if db_location:
+                            db_location.latitude = latitude
+                            db_location.longitude = longitude
+                        else:
+                            db_location = models.DriverLocation(driver_id=driver_id, latitude=latitude, longitude=longitude)
+                            db.add(db_location)
+                        db.commit()
+
+                        # NEW: Find active booking to notify the student
+                        active_booking = db.query(models.Booking).filter(
+                            models.Booking.driver_id == driver_id,
+                            models.Booking.status.in_(["ASSIGNED", "ARRIVING", "PICKED_UP"])
+                        ).first()
+
+                    finally:
+                        db.close()
                             
+                    # Broadcast location to all admins (existing logic)
                     asyncio.create_task(
                         manager.broadcast_to_admins({
                             "type": "driver_location_update",
@@ -805,6 +826,22 @@ async def websocket_driver_endpoint(websocket: WebSocket, driver_id: int):
                             }
                         })
                     )
+
+                    # NEW: If there's an active ride, send location to the specific student
+                    if active_booking:
+                        asyncio.create_task(
+                            manager.send_to_student(
+                                active_booking.student_id,
+                                {
+                                    "type": "driver_location_update",
+                                    "location": {
+                                        "latitude": latitude,
+                                        "longitude": longitude
+                                    }
+                                }
+                            )
+                        )
+
             elif message_type == "status_update":
                 # Update driver status (online/offline)
                 status = data.get("status")

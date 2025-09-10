@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Toaster, toast } from 'react-hot-toast';
-import { MapContainer, TileLayer, Marker, Polyline } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Polyline, useMap } from 'react-leaflet';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import { FiLogOut, FiDollarSign, FiCheckCircle, FiClipboard, FiMapPin, FiUser } from 'react-icons/fi';
 import * as api from '../../api';
@@ -19,6 +19,18 @@ const StatCard = ({ label, value, icon, color }) => (
     </div>
 );
 
+function MapUpdater({ bounds }) {
+    const map = useMap();
+  
+    useEffect(() => {
+      if (bounds && bounds.length > 0) {
+        map.fitBounds(bounds, { padding: [50, 50] });
+      }
+    }, [bounds, map]);
+  
+    return null;
+  }
+
 // --- Main Dashboard Component ---
 export default function DriverDashboard() {
     const [user, setUser] = useState(null);
@@ -29,6 +41,11 @@ export default function DriverDashboard() {
     const [actionLoading, setActionLoading] = useState(false);
     const [activeTab, setActiveTab] = useState('rides');
     const [earnings, setEarnings] = useState(null);
+    // const [studentLocation, setStudentLocation] = useState(null);
+    // const [driverLocation, setDriverLocation] = useState(null);
+    const [studentLocation, setStudentLocation] = useState(null);
+    const [driverLocation, setDriverLocation] = useState(null);
+    const locationInterval = useRef(null);
     const ws = useRef(null);
     const navigate = useNavigate();
     
@@ -51,8 +68,10 @@ export default function DriverDashboard() {
             if (data.type === 'new_booking') {
                 setAvailableBookings(prev => [data.booking, ...prev.filter(b => b.id !== data.booking.id)]);
                 toast.success('New ride request!');
-            } else if (data.type === 'booking_update') { // e.g., cancelled by student
-                setAvailableBookings(prev => prev.filter(b => b.id !== data.booking.id));
+            } else if (data.type === 'student_location_update') { // NEW: Handle student location
+                if (data.location) {
+                    setStudentLocation([data.location.latitude, data.location.longitude]);
+                }
             }
         };
         ws.current.onclose = () => console.log("WebSocket Disconnected");
@@ -84,6 +103,48 @@ export default function DriverDashboard() {
         return () => ws.current?.close();
     }, [navigate, setupWebSocket]);
     
+    useEffect(() => {
+        const interval = setInterval(() => {
+            navigator.geolocation.getCurrentPosition((position) => {
+                setDriverLocation([position.coords.latitude, position.coords.longitude]);
+            });
+        }, 3000); // Update every 3 seconds
+        return () => clearInterval(interval);
+    }, []);
+
+    useEffect(() => {
+        if (activeBooking && activeBooking.pickup_latitude) {
+            setStudentLocation([activeBooking.pickup_latitude, activeBooking.pickup_longitude]);
+        } else {
+            setStudentLocation(null); // Clear location when ride ends
+        }
+    }, [activeBooking]);
+
+    useEffect(() => {
+        const sendLocation = () => {
+            navigator.geolocation.getCurrentPosition(
+                (position) => {
+                    const { latitude, longitude } = position.coords;
+                    if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+                        ws.current.send(JSON.stringify({
+                            type: 'location_update',
+                            location: { latitude, longitude }
+                        }));
+                    }
+                },
+                (error) => console.error("Geolocation error:", error),
+                { enableHighAccuracy: true }
+            );
+        };
+        if (isOnline) {
+            if (locationInterval.current) clearInterval(locationInterval.current);
+            locationInterval.current = setInterval(sendLocation, 5000);
+        }
+        return () => {
+            if (locationInterval.current) clearInterval(locationInterval.current);
+        };
+    }, [isOnline]);
+
     useEffect(() => {
         const fetchRequests = async () => {
             if (isOnline && !activeBooking) {
@@ -199,6 +260,47 @@ export default function DriverDashboard() {
         }
     }, [activeTab, user]);
 
+    // this useEffect to handle sending location updates
+    useEffect(() => {
+        // Function to send location update via WebSocket
+        const sendLocation = () => {
+            navigator.geolocation.getCurrentPosition(
+                (position) => {
+                    const { latitude, longitude } = position.coords;
+                    if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+                        ws.current.send(JSON.stringify({
+                            type: 'location_update',
+                            location: { latitude, longitude }
+                        }));
+                    }
+                },
+                (error) => {
+                    console.error("Geolocation error:", error);
+                    toast.error("Could not get your location. Please enable location services.");
+                },
+                { enableHighAccuracy: true } // Option for better accuracy
+            );
+        };
+
+        // Start sending location when driver is online and WebSocket is connected
+        if (isOnline && ws.current && ws.current.readyState === WebSocket.OPEN) {
+            // Clear any existing interval to prevent duplicates
+            if (locationInterval.current) clearInterval(locationInterval.current);
+            
+            // Send location immediately and then every 5 seconds
+            sendLocation(); 
+            locationInterval.current = setInterval(sendLocation, 5000);
+        }
+
+        // Cleanup function: clear the interval when component unmounts
+        // or when the driver goes offline.
+        return () => {
+            if (locationInterval.current) {
+                clearInterval(locationInterval.current);
+            }
+        };
+    }, [isOnline]); // This effect depends only on the 'isOnline' state
+
     const handleLogout = () => {
         localStorage.clear();
         navigate('/login');
@@ -216,8 +318,16 @@ export default function DriverDashboard() {
     };
     const nextAction = getNextStatusAction();
     const destinationCoords = DESTINATIONS[activeBooking?.destination];
-    const polyline = destinationCoords ? [CAMPUS_LOCATION, destinationCoords] : [];
+    // const polyline = destinationCoords ? [CAMPUS_LOCATION, destinationCoords] : [];
 
+    const polyline = driverLocation && studentLocation ? [driverLocation, studentLocation] : [];
+
+    const bounds =
+    driverLocation && studentLocation
+      ? [driverLocation, studentLocation]
+      : null;
+
+    const mapCenter = driverLocation || [13.6288, 79.4192];
 
     return (
         <>
@@ -266,11 +376,20 @@ export default function DriverDashboard() {
                                             )}
                                         </div>
                                         <div className="h-96 rounded-lg overflow-hidden shadow-md">
-                                            <MapContainer center={CAMPUS_LOCATION} zoom={14} style={{ height: '100%', width: '100%' }}>
-                                                <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-                                                <Marker position={CAMPUS_LOCATION} title="Pickup" />
-                                                {destinationCoords && <Marker position={destinationCoords} title="Destination" />}
-                                                <Polyline pathOptions={{ color: 'red' }} positions={polyline} />
+                                            <MapContainer center={mapCenter} zoom={15} style={{ height: '100%', width: '100%' }}>
+                                            <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+                                            
+                                            {/* Driver's Marker (You are here) */}
+                                            {driverLocation && <Marker position={driverLocation} />}
+                                            
+                                            {/* Student's Marker */}
+                                            {studentLocation && <Marker position={studentLocation} />}
+
+                                            {/* Red line connecting driver and student */}
+                                            <Polyline pathOptions={{ color: 'red' }} positions={bounds || []} />
+
+                                            {/* NEW: Add the MapUpdater component here */}
+                                            <MapUpdater bounds={bounds} />
                                             </MapContainer>
                                         </div>
                                     </div>

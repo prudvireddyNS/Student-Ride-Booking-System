@@ -38,7 +38,9 @@ class UserInDB(User):
 
 class BookingBase(BaseModel):
     destination: str
-    pickup_location: Optional[str] = "Campus"
+    # pickup_location: Optional[str] = "Campus"
+    pickup_latitude: float
+    pickup_longitude: float
 
 class BookingCreate(BookingBase):
     student_id: int

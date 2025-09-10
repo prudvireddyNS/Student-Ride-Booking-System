@@ -30,6 +30,21 @@ def calculate_surge_multiplier(active_requests: int, online_drivers: int) -> flo
             return SURGE_MULTIPLIER
     return 1.0
 
+def calculate_haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """
+    Calculate the distance between two GPS coordinates in kilometers
+    using the Haversine formula.
+    """
+    R = 6371  # Radius of Earth in kilometers
+    dLat = math.radians(lat2 - lat1)
+    dLon = math.radians(lon2 - lon1)
+    a = (math.sin(dLat / 2) * math.sin(dLat / 2) +
+         math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) *
+         math.sin(dLon / 2) * math.sin(dLon / 2))
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    distance = R * c
+    return distance
+
 def get_distance(destination: str) -> float:
     """Get the distance for a given destination."""
     return DESTINATIONS.get(destination, {"distance": 5.0}).get("distance", 5.0)  # Default to 5km if destination not found
@@ -44,25 +59,30 @@ def calculate_eta(distance: float) -> int:
     # Assume average speed of 30 km/h
     return math.ceil(distance / 30 * 60)  # Convert to minutes and round up
 
-def calculate_fare(destination: str, active_requests: int, online_drivers: int) -> Tuple[float, float, float, float]:
-    """Calculate fare components and total fare.
-    
-    Returns:
-        Tuple containing (base_fare, distance_fare, surge_multiplier, total_fare)
+def calculate_fare(
+    pickup_coords: Tuple[float, float],
+    destination: str,
+    active_requests: int,
+    online_drivers: int
+) -> Tuple[float, float, float, float]:
     """
-    distance = get_distance(destination)
+    Calculate fare components based on actual distance between coordinates.
+    """
+    dest_lat, dest_lng = get_destination_coordinates(destination)
+
+    # Calculate distance using the new, accurate Haversine function
+    distance = calculate_haversine_distance(
+        lat1=pickup_coords[0],
+        lon1=pickup_coords[1],
+        lat2=dest_lat,
+        lon2=dest_lng
+    )
+    
     distance_fare = distance * PER_KM_RATE
     
-    # Use the new, separate function to calculate the surge
     surge_multiplier = calculate_surge_multiplier(active_requests, online_drivers)
-    
-    # Calculate total fare with surge pricing
     total_fare = (BASE_FARE + distance_fare) * surge_multiplier
-    
-    # Apply minimum fare if needed
     total_fare = max(total_fare, MIN_FARE)
-    
-    # Round to nearest rupee
     total_fare = round(total_fare)
     
     return BASE_FARE, distance_fare, surge_multiplier, total_fare
@@ -125,3 +145,4 @@ def is_valid_status_transition(current_status: str, new_status: str) -> bool:
     """Check if the status transition is valid."""
     valid_transitions = get_booking_status_flow()
     return new_status in valid_transitions.get(current_status, [])
+
