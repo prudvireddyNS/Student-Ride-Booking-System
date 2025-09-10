@@ -1,0 +1,177 @@
+🎯 1. What to Build (MVP Scope)
+Student App
+Select destination (from pre-set list: Tirupati, Mall, Station).
+
+See fare estimate with transparent breakdown (base + distance + surge factor).
+
+Request a ride → get matched to a driver.
+
+See driver details + status update (Assigned → Arriving → Completed).
+
+Driver App
+Toggle Online/Offline.
+
+See incoming ride requests.
+
+Accept a request → student notified.
+
+Admin Dashboard
+Show demand vs supply chart (requests vs available drivers).
+
+If demand >> supply → trigger “Surge pricing active” badge.
+
+🛠️ 2. How to Build (8h Timeline)
+⏱️ Setup
+Repo + project structure.
+
+Install dependencies.
+
+Create three roles: student, driver, admin (simple login with username).
+
+⏱️ Student Booking Flow
+Student selects destination.
+
+Backend calculates fare:
+fare = base + per_km*distance * surge_factor
+
+Store booking in DB.
+
+Emit event → notify available drivers.
+
+⏱️ Driver Flow
+Driver app shows requests in real-time.
+
+Driver accepts → booking status changes → student notified.
+
+⏱️ Admin Dashboard
+Show table/graph:
+
+Total requests
+
+Online drivers
+
+Active surge multiplier
+
+⏱️ Polish & Demo
+Add transparent fare breakdown UI.
+
+Add a simple demand-supply condition:
+
+if requests > drivers → surge_factor = 1.5.
+
+Prepare demo scenario (open 3 tabs: student, driver, admin).
+
+🧰 3. What to Use (Tech Stack)
+Frontend 
+React + Tailwind (for clean UI fast)
+
+Backend (Python)
+FastAPI (easy, async, hackathon-friendly)
+
+Real-time updates via WebSockets (FastAPI supports it)
+
+SQLite (no setup hassle) for quick DB
+
+SQLAlchemy ORM
+
+Data / APIs
+Distance calculation: hardcode approx values (no need for Google Maps).
+
+Surge logic: simple rule-based.
+
+Deployment (if needed)
+Run locally + screen share for demo.
+
+
+🏗️ 4. System Design (Simplified)
+
+[ Student Web App ]  →  [ FastAPI Backend ]  ←  [ Driver Web App ]
+                              |
+                              ↓
+                         SQLite DB
+                              |
+                              ↓
+                       [ Admin Dashboard ]
+                       
+🐍 5. Python Backend (FastAPI) Skeleton
+from fastapi import FastAPI, WebSocket
+from pydantic import BaseModel
+import sqlite3
+import random
+
+app = FastAPI()
+
+# ---- Database setup ----
+conn = sqlite3.connect("rides.db", check_same_thread=False)
+cursor = conn.cursor()
+cursor.execute("""CREATE TABLE IF NOT EXISTS bookings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student TEXT,
+    driver TEXT,
+    destination TEXT,
+    fare REAL,
+    status TEXT
+)""")
+conn.commit()
+
+# ---- Models ----
+class BookingRequest(BaseModel):
+    student: str
+    destination: str
+
+# ---- Fare calculation ----
+def calculate_fare(destination, drivers_online, requests_active):
+    base = 50
+    per_km = 10
+    distances = {"Tirupati": 15, "Mall": 5, "Station": 12}
+    surge = 1.0
+    if requests_active > drivers_online:
+        surge = 1.5
+    distance = distances.get(destination, 5)
+    return base + per_km * distance * surge, surge
+
+# ---- Endpoints ----
+@app.post("/book")
+def book_ride(req: BookingRequest):
+    # count drivers and requests
+    drivers_online = 3
+    requests_active = cursor.execute("SELECT COUNT(*) FROM bookings WHERE status='REQUESTED'").fetchone()[0]
+    fare, surge = calculate_fare(req.destination, drivers_online, requests_active)
+
+    cursor.execute("INSERT INTO bookings (student, destination, fare, status) VALUES (?,?,?,?)",
+                   (req.student, req.destination, fare, "REQUESTED"))
+    conn.commit()
+    return {"fare": fare, "surge": surge, "status": "REQUESTED"}
+
+@app.get("/bookings")
+def get_bookings():
+    rows = cursor.execute("SELECT * FROM bookings").fetchall()
+    return {"bookings": rows}
+
+@app.post("/accept/{booking_id}")
+def accept_ride(booking_id: int, driver: str):
+    cursor.execute("UPDATE bookings SET driver=?, status='ASSIGNED' WHERE id=?",
+                   (driver, booking_id))
+    conn.commit()
+    return {"status": "ASSIGNED", "driver": driver}
+
+🌟 6. Demo Flow (for judges)
+Student tab:
+
+Enter name + choose destination.
+
+System shows fare breakdown (base, distance, surge).
+
+Click “Book ride” → request created.
+
+Driver tab:
+
+Sees new ride request.
+
+Clicks “Accept” → student notified → fare confirmed.
+
+Admin tab:
+
+Shows surge activated if demand > supply.
+
+Displays demand-supply numbers.
